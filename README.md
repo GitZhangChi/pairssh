@@ -94,6 +94,10 @@ Keep cloud and host firewalls restricted to the same sources. The two endpoints 
 
 Built-ins are `hostname`, `whoami`, `pwd`, `cd`, `ls`, `cat` and `echo`. Use `/` on all platforms. Each command is limited to 4,096 bytes and file or listing output to 8 MiB. Batch mode stops at the first error. Subsystems are disabled by default and run with the service account's privileges when enabled.
 
+## Opt-in interactive shell and command execution
+
+OS shell access is disabled by default. When a server explicitly sets `"shell": true` on an inbound peer, that peer may open an interactive PTY shell (`pairssh <peer>`) or execute general commands (`pairssh <peer> "<cmd>"`) with full binary stdin/stdout/stderr streaming and exit codes. Use `-sh` / `-t` / `-T` to control shell and PTY mode, or `-builtin` to force sandboxed read-only built-ins. See [configuration](docs/configuration.md#opt-in-shell-access).
+
 ## Reuse a client in a script
 
 Launching a fresh process for each command can dominate latency, especially on Windows. With the current source build, start `pairssh -jsonl reports` once. Write a JSON object and a newline, flush stdin, then read one response line. Check each `status` before continuing. Close stdin to exit. No background service is installed on the client.

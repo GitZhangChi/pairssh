@@ -72,6 +72,24 @@ Once any TCP connection succeeds, the route is fixed. A failed handshake, change
 - `share` is an existing absolute directory, such as `C:/PairSSH-Share` on Windows. All authenticated clients can read the same tree. Use separate server instances for separate data sets. Do not share a parent of the configuration directory.
 - Optional `services` define [registered subsystems](architecture.md#registered-subsystems). Only inbound peers can receive permission.
 
+### Opt-in shell access
+
+Shell and general command execution are disabled by default. Set `"shell": true` on an inbound peer in the server's `config.json` to authorize interactive PTY shells and remote OS commands for that specific peer, and optionally set `"shell": true` on the matching outbound peer in the client's `config.json` so `pairssh <peer>` and `pairssh <peer> <cmd>` default to shell mode.
+
+Optional top-level server `shell` settings override the default OS shell:
+
+```json
+{
+  "shell": {
+    "program": "/bin/zsh",
+    "args": ["-l"],
+    "exec": ["-c"]
+  }
+}
+```
+
+Use `-builtin` on the client to run sandboxed built-in commands even against a shell-enabled peer, or `-sh` / `-t` / `-T` to explicitly request shell mode and PTY allocation.
+
 ### Two-way IPv6 example
 
 Here `west` may call `east` and accepts connections from `east`. On the second device, swap names, addresses and public keys. IPv6 brackets belong around the address when a port follows. An outbound destination can use a different address family from the local listener.

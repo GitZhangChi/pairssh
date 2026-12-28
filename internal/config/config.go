@@ -24,7 +24,14 @@ type Peer struct {
 	Address           string   `json:"address,omitempty"`
 	FallbackAddresses []string `json:"fallback_addresses,omitempty"`
 	Sources           []string `json:"sources,omitempty"`
+	Shell             bool     `json:"shell,omitempty"`
 	Keys
+}
+
+type ShellConfig struct {
+	Program string   `json:"program,omitempty"`
+	Args    []string `json:"args,omitempty"`
+	Exec    []string `json:"exec,omitempty"`
 }
 
 type Service struct {
@@ -41,6 +48,7 @@ type Config struct {
 	Address  string             `json:"address,omitempty"` // Legacy LAN listener and outgoing bind address.
 	Listen   string             `json:"listen,omitempty"`
 	Share    string             `json:"share,omitempty"`
+	Shell    *ShellConfig       `json:"shell,omitempty"`
 	Peers    map[string]Peer    `json:"peers"`
 	Services map[string]Service `json:"services,omitempty"`
 	Dir      string             `json:"-"`
@@ -186,6 +194,19 @@ func (c *Config) Validate() error {
 	}
 	if listen.IsValid() && !hasInbound {
 		return errors.New("监听时至少要授权一个入站对端")
+	}
+	if c.Shell != nil {
+		if !listen.IsValid() {
+			return errors.New("设置 shell 时必须指定 listen")
+		}
+		if c.Shell.Program != "" && (!filepath.IsAbs(c.Shell.Program) || strings.ContainsRune(c.Shell.Program, 0)) {
+			return errors.New("shell.program 必须使用绝对路径且不含空字符")
+		}
+		for _, arg := range append(append([]string{}, c.Shell.Args...), c.Shell.Exec...) {
+			if strings.ContainsRune(arg, 0) {
+				return errors.New("shell 参数无效")
+			}
+		}
 	}
 	for name, s := range c.Services {
 		if !validName.MatchString(name) || !filepath.IsAbs(s.Program) || !filepath.IsAbs(s.Script) || !digest.MatchString(s.SHA256) || len(s.Allow) == 0 {
