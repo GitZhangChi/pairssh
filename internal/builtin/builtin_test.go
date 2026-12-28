@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/GitZhangChi/pairssh/internal/wire"
 )
 
 func openSession(t *testing.T, dir string) *Session {
@@ -41,7 +43,7 @@ func check(t *testing.T, s *Session, cmd, want string) {
 func reject(t *testing.T, s *Session, cmd string, status int) {
 	t.Helper()
 	out, msg, code := s.Run(cmd)
-	if code != status || len(out) != 0 || len(msg) == 0 || !safeLine(strings.TrimSuffix(string(msg), "\n")) {
+	if code != status || len(out) != 0 || len(msg) == 0 || !wire.SafeLine(strings.TrimSuffix(string(msg), "\n")) {
 		t.Errorf("%.64q returned %d (want %d), stdout %d bytes, stderr %q", cmd, code, status, len(out), msg)
 	}
 }

@@ -255,3 +255,51 @@ func TestOfflineCommands(t *testing.T) {
 	}
 	invoke(2, "-check")
 }
+
+func TestJSONLCLI(t *testing.T) {
+	for _, args := range [][]string{
+		{"-jsonl"}, {"-jsonl", "host", "pwd"}, {"-jsonl", "-service", "export", "host"},
+		{"-jsonl", "-time", "host"}, {"-jsonl", "-trace", "host"}, {"-jsonl", "-check"},
+	} {
+		if got := run(t.Context(), args, nil, io.Discard, io.Discard); got != 2 {
+			t.Fatalf("%v: exit %d", args, got)
+		}
+	}
+	l, host := localPeer(t)
+	if err := os.Mkdir(filepath.Join(host.Share, "daily"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	s, err := server.New(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(ctx, l) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	in := strings.NewReader(`{"command":"cd daily"}
+{"command":"cat missing"}
+{"command":"pwd"}
+{"command":"echo 中文"}
+`)
+	var out, diag bytes.Buffer
+	code := run(ctx, []string{"-jsonl", "host"}, in, &out, &diag)
+	if code != 0 || diag.Len() > 0 {
+		t.Fatalf("exit %d: %s", code, diag.String())
+	}
+	dec := json.NewDecoder(&out)
+	for i, want := range []jsonReply{{}, {Status: 1}, {Stdout: "/daily\n"}, {Stdout: "中文\n"}} {
+		var got jsonReply
+		if err := dec.Decode(&got); err != nil || got.Status != want.Status || got.Stdout != want.Stdout || (got.Stderr == "") != (want.Status == 0) {
+			t.Fatalf("response %d: %+v, %v", i, got, err)
+		}
+	}
+	if dec.Decode(new(jsonReply)) != io.EOF {
+		t.Fatal("unexpected extra response")
+	}
+}

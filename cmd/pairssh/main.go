@@ -37,6 +37,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, diag io.Writer) 
 	showVersion := f.Bool("version", false, "打印版本并退出")
 	timing := f.Bool("time", false, "打印全新连接和命令耗时")
 	trace := f.Bool("trace", false, "在 stderr 输出单条命令的分段计时（JSON，与 -time 互斥）")
+	jsonLines := f.Bool("jsonl", false, "复用连接，按行读取 JSON 命令并逐条返回 JSON 结果")
 	timeout := f.Duration("timeout", 10*time.Second, "连接或单条命令超时")
 	service := f.String("service", "", "请求已注册的 SSH 子系统")
 	f.Usage = func() { fmt.Fprintln(diag, "用法  pairssh [选项] 设备 [命令]\n"+help); f.PrintDefaults() }
@@ -46,10 +47,16 @@ func run(ctx context.Context, args []string, in io.Reader, out, diag io.Writer) 
 		}
 		return 2
 	}
-	if *trace && (*timing || *service != "" || f.NArg() < 2) ||
+	modes := 0
+	for _, selected := range []bool{*initKeys, *check, *showVersion, *jsonLines, *trace, *service != ""} {
+		if selected {
+			modes++
+		}
+	}
+	offline := *initKeys || *check || *showVersion
+	if modes > 1 || offline && (f.NArg() != 0 || *timing) ||
 		*key != "" && (!*initKeys || (*key != "host" && *key != "client")) ||
-		(*check || *initKeys || *showVersion) && (f.NArg() != 0 || *service != "" || *timing) ||
-		*check && *initKeys || *showVersion && (*initKeys || *check) {
+		*trace && (*timing || f.NArg() < 2) || *jsonLines && (*timing || f.NArg() != 1) {
 		f.Usage()
 		return 2
 	}
@@ -108,7 +115,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, diag io.Writer) 
 		return 2
 	}
 	load := time.Now()
-	cfg, err := config.Load(*dir)
+	profile, err := client.Load(*dir)
 	if err != nil {
 		fmt.Fprintln(diag, err)
 		return 2
@@ -125,7 +132,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, diag io.Writer) 
 		return code
 	}
 	start := time.Now()
-	conn, err := client.Dial(ctx, cfg, f.Arg(0), *timeout)
+	conn, err := profile.Dial(ctx, f.Arg(0), *timeout)
 	if err != nil {
 		return result(255, err)
 	}
@@ -142,6 +149,11 @@ func run(ctx context.Context, args []string, in io.Reader, out, diag io.Writer) 
 	}
 	if *service != "" {
 		return result(conn.Service(*service, in, out, diag, 55*time.Minute))
+	}
+	if *jsonLines {
+		return jsonLoop(ctx, in, out, diag, func(line string, stdout, stderr io.Writer) (int, error) {
+			return conn.Run(line, stdout, stderr, *timeout)
+		})
 	}
 	execute := func(line string) int {
 		t := time.Now()

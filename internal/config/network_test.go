@@ -21,7 +21,10 @@ func testKeys(t *testing.T) Keys {
 
 func TestDirectionalConfig(t *testing.T) {
 	client, host, pair := testKeys(t), testKeys(t), testKeys(t)
-	out := Peer{Address: "node.example.org:443", Keys: Keys{Host: host.Host}}
+	out := Peer{
+		Address: "node.example.org:443", Keys: Keys{Host: host.Host},
+		FallbackAddresses: []string{"192.0.2.1:2222", "[2001:db8::10]:2222", "node.example.org:8443"},
+	}
 	in := Peer{Sources: []string{"192.0.2.4", "198.51.100.0/24"}, Keys: Keys{Client: client.Client}}
 	cfg := Config{Name: "node", Peers: map[string]Peer{"out": out}}
 	if err := cfg.Validate(); err != nil || cfg.ListenAddress() != "" || len(cfg.SourcePrefixes(out)) != 0 {
@@ -54,6 +57,9 @@ func TestDirectionalConfig(t *testing.T) {
 	want := []netip.Prefix{netip.MustParsePrefix("192.0.2.4/32"), netip.MustParsePrefix("198.51.100.0/24")}
 	if got.ListenAddress() != cfg.Listen || !slices.Equal(got.SourcePrefixes(got.Peers["in"]), want) || len(got.SourcePrefixes(got.Peers["out"])) != 0 {
 		t.Fatal("wrong inbound policy")
+	}
+	if !slices.Equal(got.Peers["out"].FallbackAddresses, out.FallbackAddresses) {
+		t.Fatal("route order changed during load")
 	}
 	got.Services["read"].Allow[0] = "out"
 	if got.Validate() == nil {
@@ -92,6 +98,7 @@ func TestInboundAndLegacyConfig(t *testing.T) {
 	}
 	for _, bad := range []Peer{
 		{Address: legacy.Address, Keys: keys, Sources: []string{"10.0.0.0/24"}},
+		{Address: legacy.Address, Keys: keys, FallbackAddresses: []string{"10.0.0.8:24822"}},
 		{Address: legacy.Address, Keys: Keys{Host: keys.Host}},
 		{Address: legacy.Address, Keys: Keys{Client: keys.Client}},
 		{Address: "198.51.100.9:24822", Keys: keys},
@@ -102,6 +109,27 @@ func TestInboundAndLegacyConfig(t *testing.T) {
 		if cfg.Validate() == nil {
 			t.Fatal("accepted invalid legacy peer")
 		}
+	}
+}
+
+func TestInvalidFallbacks(t *testing.T) {
+	keys := testKeys(t)
+	cfg := Config{Name: "desk", Peers: make(map[string]Peer)}
+	for _, routes := range [][]string{
+		{}, {"a:1", "b:2", "c:3", "d:4"}, {""}, {"a:1", "bad address:22"},
+		{"0.0.0.0:22"}, {"[::]:22"}, {"host:0"}, {"api.example.org:443"},
+		{"API.example.ORG.:0443"}, {"b:2", "b:2"},
+		{"[2001:db8::1]:22", "[2001:0db8::1]:22"},
+	} {
+		cfg.Peers["node"] = Peer{Address: "api.example.org:443", Keys: Keys{Host: keys.Host}, FallbackAddresses: routes}
+		if cfg.Validate() == nil {
+			t.Errorf("accepted invalid fallbacks %q", routes)
+		}
+	}
+	cfg.Listen, cfg.Share = "127.0.0.1:24822", t.TempDir()
+	cfg.Peers["node"] = Peer{Sources: []string{"127.0.0.1"}, Keys: Keys{Client: keys.Client}, FallbackAddresses: []string{"a:1"}}
+	if cfg.Validate() == nil {
+		t.Fatal("accepted fallbacks for inbound-only peer")
 	}
 }
 

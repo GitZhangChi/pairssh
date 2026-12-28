@@ -7,14 +7,26 @@ pairssh                          pairsshd
    |--- TCP to the configured endpoint --->|  check source against inbound networks
    |<-- SSH handshake and host key --------|  client pins the server's Ed25519 key
    |--- signed device authentication ----->|  check name, source and client key together
-   |--- session channel + exec ----------->|  built-in command in a virtual directory
+   |--- channel open with command -------->|  built-in command in a virtual directory
    |<-- stdout, stderr, exit status -------|
    |--- next session on the same TCP ----->|  same working directory
 ```
 
 The initial source filter precedes the SSH handshake. The server checks the source again against the **specific authenticated peer**. A peer with only a dialing address has no inbound grant. The server accepts at most 24 connections, allows 10 seconds for the handshake and limits an authenticated connection to an hour. Requests run sequentially within a connection.
 
-Only session channels with `exec` or a registered `subsystem` are accepted. No shell, environment injection, PTY or forwarding requests are supported. File commands use [os.Root](https://pkg.go.dev/os#Root) and virtual slash-separated paths. Their safety also depends on the [contents of the shared directory](../SECURITY.md).
+Once the host key and client identity are verified, the client checks the server's SSH identification string. A server advertising `SSH-2.0-PairSSH_3` supports the `exec-v1@gitzhangchi.github.io` channel. Its open payload is one SSH string of up to 4,096 bytes. The server accepts the channel and dispatches the built-in immediately, saving the separate `exec` request round trip. The reply uses standard channel data, extended data for stderr and one `exit-status`. A missing or ambiguous status is a transport error.
+
+Other servers receive standard `session` then `exec` messages. The choice is made before a command is sent. A rejected channel or lost reply never triggers a second attempt. Both paths use the same built-in dispatcher and working directory. Each client connection processes one request at a time. Overlapping calls fail with `client.ErrBusy` to protect the working directory and deadline.
+
+Registered subsystems always require a separate `session` and an authorized `subsystem` request. The new channel cannot dispatch them. No shell, environment injection, PTY or forwarding requests are supported. File commands use [os.Root](https://pkg.go.dev/os#Root) and virtual slash-separated paths. Their safety also depends on the [contents of the shared directory](../SECURITY.md).
+
+## JSON Lines
+
+`pairssh -jsonl reports` keeps a single process and SSH connection open for a script. Each UTF-8 line is one JSON object with exactly one `command` string. The encoded line must fit the 64 KiB scanner buffer including its newline. The decoded command follows the 4,096-byte, single-line built-in rules. Write one request and read its response before sending the next, to keep both pipes flowing.
+
+Each reply has numeric `status` and string `stdout` and `stderr`. Newlines inside the strings are escaped. Empty output still produces a response. Each stream is limited to 8 MiB before JSON encoding. A failed built-in returns a nonzero status without closing the stream. The caller must inspect each reply, including for `cd`. Plain batch mode still stops on the first error.
+
+Close stdin to finish with exit 0. Malformed input exits 2, interruption exits 130 and transport or output failure exits 255. A request without a complete reply has an unknown outcome. There is no reconnect, retry or local command listener. The one-hour connection limit still applies. This mode accepts `-dir` and `-timeout` and is mutually exclusive with timing, service and offline modes.
 
 ## Registered subsystems
 
@@ -41,7 +53,7 @@ Stdin is half-closed at EOF. Both output streams drain concurrently before the e
 
 ## Timing and failures
 
-The client defaults to a 10-second connection budget shared by DNS, TCP and the SSH handshake. Each built-in command receives a separate timeout of the same length. Set `-timeout 20s` before the peer name to adjust these budgets. The client never retries a command after disconnecting.
+The client defaults to a 10-second connection budget shared by DNS, TCP, any [alternate endpoints](configuration.md#alternate-endpoints) and the SSH handshake. Each built-in command receives a separate timeout of the same length. Set `-timeout 20s` before the peer name to adjust these budgets. The client never retries a command after disconnecting.
 
 | Exit | Meaning |
 | --- | --- |
@@ -58,7 +70,7 @@ A registered job can return its own nonzero exit status. Batch input stops at th
 | `entry_unix_us`, `end_unix_us` | Wall-clock anchors around CLI processing |
 | `config_us`, `keys_setup_us` | Loading configuration and preparing the authenticated connection |
 | `tcp_us`, `ssh_auth_us` | Dial including DNS, then SSH negotiation and authentication |
-| `command_us` | Session open through the final status |
+| `command_us` | Channel open through the final status |
 | `first_stdout_us`, `stdout_us`, `status_tail_us` | Wait for first output, write interval, remaining command time. Omitted for empty stdout |
 | `close_us`, `total_us` | Connection cleanup and total CLI time |
 

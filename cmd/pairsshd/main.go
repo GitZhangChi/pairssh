@@ -44,6 +44,7 @@ func main() {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	waiting := false
 	for {
 		listener, err := net.Listen("tcp", cfg.ListenAddress())
 		if err == nil {
@@ -57,7 +58,10 @@ func main() {
 		if !os.IsTimeout(err) && !isUnavailable(err) {
 			log.Fatal(err)
 		}
-		log.Printf("监听地址尚不可用，15 秒后重试 %v", err)
+		if !waiting {
+			log.Printf("监听地址尚不可用，每 15 秒重试 %v", err)
+			waiting = true
+		}
 		select {
 		case <-ctx.Done():
 			return

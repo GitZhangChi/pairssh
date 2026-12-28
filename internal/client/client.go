@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/netip"
+	"sync/atomic"
 	"time"
 
 	"github.com/GitZhangChi/pairssh/internal/config"
@@ -20,15 +20,35 @@ type Client struct {
 	conn   *ssh.Client
 	socket net.Conn
 	stop   func() bool
+	busy   atomic.Bool
+	fast   bool
 
 	// Local monotonic boundaries for the optional CLI timing report.
 	TCPStart, SSHStart time.Time
 }
 
+// Profile owns a validated configuration. Keep it private so a caller cannot
+// change a peer's address or pinned key between validation and use.
+type Profile struct{ cfg *config.Config }
+
+func Load(dir string) (*Profile, error) {
+	cfg, err := config.Load(dir)
+	if err != nil {
+		return nil, err
+	}
+	return &Profile{cfg}, nil
+}
+
+// Dial validates caller-owned configurations on every call.
 func Dial(ctx context.Context, c *config.Config, name string, timeout time.Duration) (*Client, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
+	return (&Profile{c}).Dial(ctx, name, timeout)
+}
+
+func (p *Profile) Dial(ctx context.Context, name string, timeout time.Duration) (*Client, error) {
+	c := p.cfg
 	peer, ok := c.Peers[name]
 	if !ok {
 		return nil, fmt.Errorf("设备 %q 未配对", name)
@@ -50,23 +70,15 @@ func Dial(ctx context.Context, c *config.Config, name string, timeout time.Durat
 		Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)},
 	}
 	tcpStart := time.Now()
-	// DNS, TCP and SSH share one connection budget. Only legacy peers
-	// require a fixed source address. Let the OS pick the route otherwise.
-	d := net.Dialer{Deadline: tcpStart.Add(timeout)}
-	network := "tcp"
-	if c.Address != "" {
-		local := netip.MustParseAddrPort(c.Address).Addr()
-		d.LocalAddr = &net.TCPAddr{IP: local.AsSlice()}
-		network = "tcp4"
-	}
-	raw, err := d.DialContext(ctx, network, peer.Address)
+	deadline := tcpStart.Add(timeout)
+	raw, endpoint, err := dialTCP(ctx, c, peer, deadline)
 	if err != nil {
 		return nil, err
 	}
 	sshStart := time.Now()
 	stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
-	_ = raw.SetDeadline(d.Deadline)
-	cc, ch, rq, err := ssh.NewClientConn(raw, peer.Address, profile)
+	_ = raw.SetDeadline(deadline)
+	cc, ch, rq, err := ssh.NewClientConn(raw, endpoint, profile)
 	if err != nil {
 		stop()
 		raw.Close()
@@ -75,11 +87,32 @@ func Dial(ctx context.Context, c *config.Config, name string, timeout time.Durat
 	_ = raw.SetDeadline(time.Time{})
 	return &Client{
 		conn: ssh.NewClient(cc, ch, rq), socket: raw, stop: stop,
+		fast:     string(cc.ServerVersion()) == wire.Version,
 		TCPStart: tcpStart, SSHStart: sshStart,
 	}, nil
 }
 
 func (c *Client) Close() error { c.stop(); return c.conn.Close() }
+
+// One connection has one working directory and one socket deadline. Reject
+// overlap rather than letting an earlier request clear a later one's deadline.
+var ErrBusy = errors.New("同一连接正在执行其他请求")
+
+func (c *Client) begin(timeout time.Duration) error {
+	if !c.busy.CompareAndSwap(false, true) {
+		return ErrBusy
+	}
+	if err := c.socket.SetDeadline(time.Now().Add(timeout)); err != nil {
+		c.busy.Store(false)
+		return err
+	}
+	return nil
+}
+
+func (c *Client) end() {
+	_ = c.socket.SetDeadline(time.Time{})
+	c.busy.Store(false)
+}
 
 // ValidateCommandLength checks the byte length of the complete SSH exec request text.
 func ValidateCommandLength(line string) error {
@@ -90,84 +123,81 @@ func ValidateCommandLength(line string) error {
 }
 
 func (c *Client) Run(line string, out, diag io.Writer, timeout time.Duration) (int, error) {
-	// Reject before Session.Run can include the whole command in an error.
 	if err := ValidateCommandLength(line); err != nil {
 		return 2, err
 	}
-	_ = c.socket.SetDeadline(time.Now().Add(timeout))
-	defer c.socket.SetDeadline(time.Time{})
-	sess, err := c.conn.NewSession()
+	if err := c.begin(timeout); err != nil {
+		return 255, err
+	}
+	defer c.end()
+
+	// Select the protocol before sending anything. An unsuccessful open may
+	// still have executed the command, so never fall back after this point.
+	payload := ssh.Marshal(wire.Request{Value: line})
+	kind, extra := "session", []byte(nil)
+	if c.fast {
+		kind, extra = wire.ExecChannel, payload
+	}
+	ch, requests, err := c.conn.OpenChannel(kind, extra)
 	if err != nil {
 		return 255, err
 	}
-	defer sess.Close()
-	sess.Stdout, sess.Stderr = out, diag
-	err = sess.Run(line)
-	if err == nil {
-		return 0, nil
+	defer ch.Close()
+	if !c.fast {
+		if err := request(ch, "exec", payload); err != nil {
+			return 255, err
+		}
 	}
-	var exit *ssh.ExitError
-	if errors.As(err, &exit) && exit.ExitStatus() >= 0 {
-		return exit.ExitStatus(), nil
-	}
-	return 255, err
+	return c.receive(ch, requests, out, diag)
 }
 
-// Service carries the application's own framing without consuming or decoding
-// its bytes. Half-close stdin on EOF, but continue draining both output streams.
+func request(ch ssh.Channel, kind string, payload []byte) error {
+	ok, err := ch.SendRequest(kind, true, payload)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("对端拒绝 %s 请求", kind)
+	}
+	return nil
+}
+
+// Service streams raw bytes. EOF half-closes stdin while stdout and stderr
+// continue draining. An io.ReadCloser is owned for the duration of the call
+// and closed if the remote end stops while a local read is pending.
 func (c *Client) Service(name string, in io.Reader, out, diag io.Writer, timeout time.Duration) (int, error) {
-	_ = c.socket.SetDeadline(time.Now().Add(timeout))
-	defer c.socket.SetDeadline(time.Time{})
+	if err := c.begin(timeout); err != nil {
+		return 255, err
+	}
+	defer c.end()
 	ch, requests, err := c.conn.OpenChannel("session", nil)
 	if err != nil {
 		return 255, err
 	}
 	defer ch.Close()
-	ok, err := ch.SendRequest("subsystem", true, ssh.Marshal(wire.Request{Value: name}))
-	if err != nil {
+	if err := request(ch, "subsystem", ssh.Marshal(wire.Request{Value: name})); err != nil {
 		return 255, err
 	}
-	if !ok {
-		return 255, errors.New("对端不允许该子系统")
-	}
-	status := make(chan int, 1)
+	input := make(chan error, 1)
 	go func() {
-		code := -1
-		for r := range requests {
-			var exit wire.Exit
-			if r.Type == "exit-status" && ssh.Unmarshal(r.Payload, &exit) == nil && exit.Status <= 255 {
-				code = int(exit.Status)
-			}
-			if r.WantReply {
-				_ = r.Reply(false, nil)
-			}
-		}
-		status <- code
-	}()
-	go func() {
-		if _, err := io.Copy(ch, in); err != nil {
+		_, err := io.Copy(ch, in)
+		input <- err
+		if err != nil {
 			_ = ch.Close()
 			return
 		}
 		_ = ch.CloseWrite()
 	}()
-	diagnostics := make(chan error, 1)
-	go func() {
-		_, err := io.Copy(diag, ch.Stderr())
-		if err != nil {
-			_ = ch.Close()
+	code, err := c.receive(ch, requests, out, diag)
+	select {
+	case inputErr := <-input:
+		if err == nil && inputErr != nil && code == 0 {
+			return 255, inputErr
 		}
-		diagnostics <- err
-	}()
-	if _, err = io.Copy(out, ch); err != nil {
-		return 255, err
+	default:
+		if closer, ok := in.(io.ReadCloser); ok {
+			_ = closer.Close()
+		}
 	}
-	if err = <-diagnostics; err != nil {
-		return 255, err
-	}
-	code := <-status
-	if code < 0 {
-		return 255, io.ErrUnexpectedEOF
-	}
-	return code, nil
+	return code, err
 }

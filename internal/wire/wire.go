@@ -1,12 +1,30 @@
 // Package wire declares the SSH application profile shared by the two ends.
 package wire
 
-import "golang.org/x/crypto/ssh"
+import (
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
-const Version = "SSH-2.0-PairSSH_2"
+	"golang.org/x/crypto/ssh"
+)
+
+// Version 3 accepts one built-in in the channel-open payload. Only use this
+// optimization when the authenticated peer advertises this exact profile.
+const Version = "SSH-2.0-PairSSH_3"
+const ExecChannel = "exec-v1@gitzhangchi.github.io"
 
 // MaxCommandBytes excludes the SSH string length prefix.
 const MaxCommandBytes = 4096
+const MaxOutputBytes = 8 << 20
+
+func UnsafeRune(r rune) bool {
+	return unicode.IsControl(r) || r == '\u2028' || r == '\u2029' || unicode.Is(unicode.Bidi_Control, r)
+}
+
+func SafeLine(s string) bool {
+	return utf8.ValidString(s) && !strings.ContainsFunc(s, UnsafeRune)
+}
 
 type Request struct{ Value string }
 type Exit struct{ Status uint32 }

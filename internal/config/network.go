@@ -58,6 +58,9 @@ func (c *Config) validateListener() (netip.Addr, error) {
 
 func (c *Config) validatePeer(p Peer, listen netip.Addr) error {
 	if c.Address != "" {
+		if p.FallbackAddresses != nil {
+			return errors.New("旧版 address 固定本机接口，不能指定 fallback_addresses")
+		}
 		if !legacyAddress(p.Address).IsValid() || p.Host == "" || p.Client == "" || p.Sources != nil {
 			return errors.New("旧版配对需要私网或回环 IPv4 地址、1024 以上端口和双向公钥，不能指定 sources")
 		}
@@ -68,6 +71,9 @@ func (c *Config) validatePeer(p Peer, listen netip.Addr) error {
 	}
 	if (p.Address == "") != (p.Host == "") || (p.Address != "" && !destination(p.Address)) {
 		return errors.New("出站需要 address（IP 或 DNS 主机名及端口）和 host_key")
+	}
+	if err := p.validateFallbacks(); err != nil {
+		return err
 	}
 	if p.Client == "" && p.Sources == nil {
 		return nil
@@ -108,6 +114,37 @@ func destination(value string) bool {
 	}
 	last := host[strings.LastIndexByte(host, '.')+1:]
 	return strings.Trim(last, "0123456789") != ""
+}
+
+func (p Peer) validateFallbacks() error {
+	if p.FallbackAddresses == nil {
+		return nil
+	}
+	if p.Address == "" || len(p.FallbackAddresses) < 1 || len(p.FallbackAddresses) > 3 {
+		return errors.New("有出站地址时可设置 1 至 3 个 fallback_addresses")
+	}
+	seen := map[string]bool{destinationID(p.Address): true}
+	for i, value := range p.FallbackAddresses {
+		if !destination(value) {
+			return fmt.Errorf("fallback_addresses[%d] 需要 IP 或 DNS 主机名及端口", i)
+		}
+		id := destinationID(value)
+		if seen[id] {
+			return fmt.Errorf("fallback_addresses[%d] 与已有地址重复", i)
+		}
+		seen[id] = true
+	}
+	return nil
+}
+
+// Compare validated destinations without resolving them or changing how the
+// dialer interprets their original spelling.
+func destinationID(value string) string {
+	if ap, err := netip.ParseAddrPort(value); err == nil {
+		return ap.String()
+	}
+	host, port, _ := net.SplitHostPort(value)
+	return strings.ToLower(strings.TrimSuffix(host, ".")) + ":" + strings.TrimLeft(port, "0")
 }
 
 func sourcePrefix(value string) netip.Prefix {
