@@ -1,0 +1,89 @@
+# PairSSH
+
+[English](README.md) · [配置参考](docs/configuration.md) · [云服务器与桌面部署](docs/deployment.md) · [安全说明](SECURITY.md)
+
+**通过 SSH 读取指定目录的文件、运行管理员预先登记的任务，无需给使用者开放 Shell。** Linux、macOS 和 Windows 都能作为客户端或服务端。两端使用独立公钥配对，服务端按设备限制来源 IP 或网段。
+
+例如，运维人员可以从 Windows 笔记本读取云主机导出的巡检报告。笔记本无需监听端口，也不需要云主机上的系统登录账号。
+
+```console
+$ pairssh reports hostname
+reports-01
+$ printf 'cd daily\npwd\ncat status.txt\n' | pairssh reports
+/daily
+Backup completed
+```
+
+批处理复用一次 SSH 认证，当前目录在同一连接内保留。重新连接从共享根目录 `/` 开始。内置命令直接在服务端进程中执行。服务端不提供任意命令、PTY、端口转发和代理转发。
+
+## 安装
+
+从 [CI 构建](https://github.com/GitZhangChi/pairssh/actions/workflows/ci.yml) 获取对应平台的压缩包和 `SHA256SUMS`，[校验后解压](docs/deployment.md)。每个包都包含客户端、服务端和文档。
+
+| 系统 | x86-64 | Arm64 |
+| --- | --- | --- |
+| Linux | `linux-amd64` | `linux-arm64` |
+| macOS | `darwin-amd64` | `darwin-arm64` |
+| Windows | `windows-amd64` | `windows-arm64` |
+
+也可以在源码根目录使用 Go 1.26 或更新版本编译。
+
+```sh
+go mod download
+go mod verify
+go build -o . ./cmd/pairssh ./cmd/pairsshd
+```
+
+只想先体验一次，可复制运行[单机示例](README.md#try-it-on-one-machine)。它在回环地址上启动临时服务，执行后清理。Windows 用户可以直接使用[原生 PowerShell 示例](docs/deployment.md#2-pair-the-windows-client)。
+
+## 把客户端连到云主机
+
+下面用 `desk` 表示客户端，`reports` 表示服务端。默认配置目录为用户主目录下的 `.config/pairssh`，也可以给两端程序传入 `-dir 绝对路径`。
+
+**第一步，分别生成身份。** 在服务器执行 `pairssh -init -key host`，在客户端执行 `pairssh -init -key client`。通过可信渠道交换并核对这两行公钥。私钥始终留在各自机器。重复初始化只补齐缺少的密钥。
+
+**第二步，写入服务器的 `config.json`。** 创建独立目录 `/srv/reports`，只放允许读取的文件。把示例地址换成云主机网卡的实际地址和服务端看到的客户端出口地址。云安全组和主机防火墙也应限制来源和端口。
+
+```json
+{
+  "name": "reports",
+  "listen": "192.0.2.10:24822",
+  "share": "/srv/reports",
+  "peers": {
+    "desk": {
+      "sources": ["198.51.100.27/32"],
+      "client_key": "ssh-ed25519 <替换为客户端公钥内容>"
+    }
+  }
+}
+```
+
+**第三步，写入客户端的 `config.json`。** 如果云厂商做了公网地址转换，`address` 应填写可达的公网域名和端口。IPv6 目标写作 `[2001:db8::10]:24822`。只发起连接的设备无需配置共享目录。
+
+```json
+{
+  "name": "desk",
+  "peers": {
+    "reports": {
+      "address": "reports.example.com:24822",
+      "host_key": "ssh-ed25519 <替换为服务端公钥内容>"
+    }
+  }
+}
+```
+
+**第四步，验证并启动。** 在服务端先执行 `pairsshd -check`，通过后执行 `pairsshd`。客户端先执行 `pairssh -check`，再执行下列命令。两端的 `-check` 都是离线检查。跨网使用需要已有的 TCP 路由，程序不会自动打洞、配置防火墙或提供中继。
+
+```sh
+pairssh reports hostname
+pairssh -time reports whoami
+pairssh reports ls
+pairssh reports cat "daily/status report.txt"
+pairssh -trace reports hostname
+```
+
+只执行 `pairssh reports` 可逐行交互，输入 `help` 查看帮助，输入 `exit` 退出。内置命令有 `hostname`、`whoami`、`pwd`、`cd`、`ls`、`cat` 和 `echo`。路径统一使用正斜杠。单条命令最多 4096 字节，文件或目录列表最多 8 MiB，`cat` 只返回 UTF-8 文本。批处理遇错即停。
+
+需要以双向字节流调用固定任务时，使用 `pairssh -service export reports`。子系统默认关闭。管理员须指定程序、脚本摘要、固定参数和授权设备。外部程序按服务账号权限运行，共享目录边界只约束内置文件命令。
+
+[架构和计时](docs/architecture.md) · [旧配置迁移](docs/configuration.md#existing-installations) · [贡献指南](CONTRIBUTING.md) · [MIT 许可证](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
