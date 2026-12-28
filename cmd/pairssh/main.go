@@ -1,0 +1,161 @@
+// Command pairssh uses a paired SSH identity for interactive and scripted sessions.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"time"
+
+	"github.com/GitZhangChi/pairssh/internal/client"
+	"github.com/GitZhangChi/pairssh/internal/config"
+	"github.com/GitZhangChi/pairssh/internal/version"
+)
+
+const help = "hostname | whoami | pwd | cd 路径 | ls [路径] | cat 路径 | echo 文本 | exit"
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	code := run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
+}
+
+func run(ctx context.Context, args []string, in io.Reader, out, diag io.Writer) int {
+	entry := time.Now()
+	f := flag.NewFlagSet("pairssh", flag.ContinueOnError)
+	f.SetOutput(diag)
+	dir := f.String("dir", config.Directory(), "本机配置目录")
+	initKeys := f.Bool("init", false, "在本机生成缺少的密钥，只输出两把公钥")
+	key := f.String("key", "", "与 -init 一起使用，只输出 host 或 client 的公钥")
+	check := f.Bool("check", false, "离线验证客户端配置和身份")
+	showVersion := f.Bool("version", false, "打印版本并退出")
+	timing := f.Bool("time", false, "打印全新连接和命令耗时")
+	trace := f.Bool("trace", false, "在 stderr 输出单条命令的分段计时（JSON，与 -time 互斥）")
+	timeout := f.Duration("timeout", 10*time.Second, "连接或单条命令超时")
+	service := f.String("service", "", "请求已注册的 SSH 子系统")
+	f.Usage = func() { fmt.Fprintln(diag, "用法  pairssh [选项] 设备 [命令]\n"+help); f.PrintDefaults() }
+	if err := f.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	if *trace && (*timing || *service != "" || f.NArg() < 2) ||
+		*key != "" && (!*initKeys || (*key != "host" && *key != "client")) ||
+		(*check || *initKeys || *showVersion) && (f.NArg() != 0 || *service != "" || *timing) ||
+		*check && *initKeys || *showVersion && (*initKeys || *check) {
+		f.Usage()
+		return 2
+	}
+	if *showVersion {
+		fmt.Fprintln(out, "pairssh", version.Version)
+		return 0
+	}
+	if *initKeys {
+		keys, err := config.Init(*dir)
+		if err == nil {
+			switch *key {
+			case "host":
+				_, err = fmt.Fprintln(out, keys.Host)
+			case "client":
+				_, err = fmt.Fprintln(out, keys.Client)
+			default:
+				err = json.NewEncoder(out).Encode(keys)
+			}
+		}
+		if err != nil {
+			fmt.Fprintln(diag, err)
+			return 1
+		}
+		return 0
+	}
+	if *check {
+		cfg, err := config.Load(*dir)
+		if err != nil {
+			fmt.Fprintln(diag, err)
+			return 2
+		}
+		count := 0
+		for _, p := range cfg.Peers {
+			if p.Address != "" {
+				count++
+			}
+		}
+		if count == 0 {
+			fmt.Fprintln(diag, "未设置出站设备，请使用 pairsshd -check 检查服务端配置")
+			return 2
+		}
+		if _, err := cfg.Signer(false); err != nil {
+			fmt.Fprintln(diag, err)
+			return 2
+		}
+		fmt.Fprintf(out, "客户端配置有效，可连接 %d 个对端\n", count)
+		return 0
+	}
+	if f.NArg() < 1 || *timeout <= 0 || (*service != "" && f.NArg() != 1) {
+		f.Usage()
+		return 2
+	}
+	command := strings.Join(f.Args()[1:], " ")
+	if err := client.ValidateCommandLength(command); err != nil {
+		fmt.Fprintln(diag, err)
+		return 2
+	}
+	load := time.Now()
+	cfg, err := config.Load(*dir)
+	if err != nil {
+		fmt.Fprintln(diag, err)
+		return 2
+	}
+	// Ctrl+C closes the socket. Report an interrupt consistently, without
+	// printing the resulting transport error as a network failure.
+	result := func(code int, err error) int {
+		if ctx.Err() == context.Canceled {
+			return 130
+		}
+		if err != nil {
+			fmt.Fprintln(diag, err)
+		}
+		return code
+	}
+	start := time.Now()
+	conn, err := client.Dial(ctx, cfg, f.Arg(0), *timeout)
+	if err != nil {
+		return result(255, err)
+	}
+	connected := time.Now()
+	var traceOut *timedOutput
+	if *trace {
+		traceOut = &timedOutput{Writer: out, entry: entry, load: load, dial: start, connected: connected}
+		out = traceOut
+		defer traceOut.report(diag, conn)
+	}
+	defer conn.Close()
+	if *timing {
+		fmt.Fprintln(diag, "连接和公钥认证", time.Since(start).Round(time.Microsecond))
+	}
+	if *service != "" {
+		return result(conn.Service(*service, in, out, diag, 55*time.Minute))
+	}
+	execute := func(line string) int {
+		t := time.Now()
+		code := result(conn.Run(line, out, diag, *timeout))
+		if traceOut != nil {
+			traceOut.command, traceOut.done = t, time.Now()
+		}
+		if *timing {
+			fmt.Fprintf(diag, "命令耗时 %s，累计 %s，退出码 %d\n", time.Since(t).Round(time.Microsecond), time.Since(start).Round(time.Microsecond), code)
+		}
+		return code
+	}
+	if f.NArg() > 1 {
+		return execute(command)
+	}
+	return commandLoop(ctx, f.Arg(0), in, diag, execute)
+}

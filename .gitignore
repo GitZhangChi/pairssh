@@ -1,0 +1,15 @@
+/dist/
+/hssh
+/hssh.exe
+/coverage.out
+.DS_Store
+
+/hsshd
+/hsshd.exe
+*.pem
+config.json
+
+/pairssh
+/pairssh.exe
+/pairsshd
+/pairsshd.exe
