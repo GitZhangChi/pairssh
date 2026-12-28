@@ -18,7 +18,7 @@ Backup completed
 
 ## 安装
 
-从 [CI 构建](https://github.com/GitZhangChi/pairssh/actions/workflows/ci.yml) 获取对应平台的压缩包和 `SHA256SUMS`，[校验后解压](docs/deployment.md)。每个包都包含客户端、服务端和文档。
+从 [GitHub Releases](https://github.com/GitZhangChi/pairssh/releases/latest) 获取对应平台的压缩包和 `SHA256SUMS`，[校验后解压](docs/deployment.md)。每个包都包含客户端、服务端和文档。
 
 | 系统 | x86-64 | Arm64 |
 | --- | --- | --- |

@@ -27,7 +27,7 @@ The three commands share one authenticated connection and one working directory.
 | macOS | `darwin-amd64` | `darwin-arm64` |
 | Windows | `windows-amd64` | `windows-arm64` |
 
-Download a matching archive and `SHA256SUMS` from [builds](https://github.com/GitZhangChi/pairssh/actions/workflows/ci.yml). [Verify and unpack it](docs/deployment.md) in a fresh directory. Each archive includes both programs and the manuals. To build from source with Go 1.26 or newer, run these commands in the checkout.
+Download the archive for your platform and `SHA256SUMS` from [GitHub Releases](https://github.com/GitZhangChi/pairssh/releases/latest). [Verify and unpack it](docs/deployment.md) in a fresh directory. Each archive includes both programs and the manuals. To build from source with Go 1.26 or newer, run these commands in the checkout.
 
 ```sh
 go mod download
