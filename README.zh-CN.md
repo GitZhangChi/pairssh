@@ -86,6 +86,19 @@ pairssh -trace reports hostname
 
 需要以双向字节流调用固定任务时，使用 `pairssh -service export reports`。子系统默认关闭。管理员须指定程序、脚本摘要、固定参数和授权设备。外部程序按服务账号权限运行，共享目录边界只约束内置文件命令。
 
+## 可选交互式 Shell 与通用命令执行
+
+服务端默认仍关闭系统 Shell。只有在服务端为指定对端显式配置 `"shell": true` 后，该配对设备才能打开交互式 PTY Shell 或执行通用系统命令：
+
+```sh
+pairssh reports              # 对端配置 "shell": true 时自动进入交互式 PTY Shell
+pairssh reports "uname -a"   # 远端执行通用命令并流式透传 stdin/stdout/stderr 与退出码
+pairssh -sh -t reports top   # 显式启用 Shell 模式并分配 PTY
+pairssh -builtin reports ls  # 即使已启用 Shell，仍可强制走内置受限只读模式
+```
+
+服务端还可通过顶层 `shell` 字段自定义默认 Shell 程序与参数，详见[配置参考](docs/configuration.md)。
+
 ## 脚本连续执行命令
 
 使用当前源码编译的客户端，可以启动一次 `pairssh -jsonl reports`，让多条命令共用一个进程、一次认证和一个工作目录。在 Windows PowerShell 中可以这样调用。

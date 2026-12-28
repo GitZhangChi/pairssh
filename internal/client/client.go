@@ -114,6 +114,18 @@ func (c *Client) end() {
 	c.busy.Store(false)
 }
 
+func (p *Profile) PeerShell(name string) bool {
+	return p.cfg.Peers[name].Shell
+}
+
+// ValidateShellCommandLength checks the byte length of a remote shell command.
+func ValidateShellCommandLength(line string) error {
+	if len(line) > wire.MaxShellCommandBytes {
+		return fmt.Errorf("命令超过 %d 字节", wire.MaxShellCommandBytes)
+	}
+	return nil
+}
+
 // ValidateCommandLength checks the byte length of the complete SSH exec request text.
 func ValidateCommandLength(line string) error {
 	if len(line) > wire.MaxCommandBytes {

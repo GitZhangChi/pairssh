@@ -14,6 +14,7 @@ import (
 
 	"github.com/GitZhangChi/pairssh/internal/client"
 	"github.com/GitZhangChi/pairssh/internal/config"
+	"github.com/GitZhangChi/pairssh/internal/termio"
 	"github.com/GitZhangChi/pairssh/internal/version"
 )
 
@@ -38,8 +39,12 @@ func run(ctx context.Context, args []string, in io.Reader, out, diag io.Writer) 
 	timing := f.Bool("time", false, "打印全新连接和命令耗时")
 	trace := f.Bool("trace", false, "在 stderr 输出单条命令的分段计时（JSON，与 -time 互斥）")
 	jsonLines := f.Bool("jsonl", false, "复用连接，按行读取 JSON 命令并逐条返回 JSON 结果")
-	timeout := f.Duration("timeout", 10*time.Second, "连接或单条命令超时")
+	timeout := f.Duration("timeout", 10*time.Second, "连接或单条内置命令超时")
 	service := f.String("service", "", "请求已注册的 SSH 子系统")
+	shellMode := f.Bool("sh", false, "使用远端系统 Shell 或通用命令执行（需服务端授权）")
+	builtinMode := f.Bool("builtin", false, "强制使用内置受限只读命令模式")
+	forcePTY := f.Bool("t", false, "强制分配远端 PTY 终端（启用 Shell 模式）")
+	disablePTY := f.Bool("T", false, "禁用远端 PTY 终端分配")
 	f.Usage = func() { fmt.Fprintln(diag, "用法  pairssh [选项] 设备 [命令]\n"+help); f.PrintDefaults() }
 	if err := f.Parse(args); err != nil {
 		if err == flag.ErrHelp {
@@ -47,6 +52,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, diag io.Writer) 
 		}
 		return 2
 	}
+	wantShellFlag := *shellMode || *forcePTY || *disablePTY
 	modes := 0
 	for _, selected := range []bool{*initKeys, *check, *showVersion, *jsonLines, *trace, *service != ""} {
 		if selected {
@@ -54,7 +60,10 @@ func run(ctx context.Context, args []string, in io.Reader, out, diag io.Writer) 
 		}
 	}
 	offline := *initKeys || *check || *showVersion
-	if modes > 1 || offline && (f.NArg() != 0 || *timing) ||
+	if modes > 1 || offline && (f.NArg() != 0 || *timing || wantShellFlag || *builtinMode) ||
+		(*shellMode && *builtinMode) || (*forcePTY && *disablePTY) || (*builtinMode && (*forcePTY || *disablePTY)) ||
+		(wantShellFlag && (*jsonLines || *trace || *service != "")) ||
+		(*builtinMode && (*jsonLines || *service != "")) ||
 		*key != "" && (!*initKeys || (*key != "host" && *key != "client")) ||
 		*trace && (*timing || f.NArg() < 2) || *jsonLines && (*timing || f.NArg() != 1) {
 		f.Usage()
@@ -110,15 +119,38 @@ func run(ctx context.Context, args []string, in io.Reader, out, diag io.Writer) 
 		return 2
 	}
 	command := strings.Join(f.Args()[1:], " ")
-	if err := client.ValidateCommandLength(command); err != nil {
-		fmt.Fprintln(diag, err)
-		return 2
+	if wantShellFlag {
+		if err := client.ValidateShellCommandLength(command); err != nil {
+			fmt.Fprintln(diag, err)
+			return 2
+		}
 	}
 	load := time.Now()
 	profile, err := client.Load(*dir)
 	if err != nil {
+		if !wantShellFlag {
+			if cmdErr := client.ValidateCommandLength(command); cmdErr != nil {
+				fmt.Fprintln(diag, cmdErr)
+				return 2
+			}
+		}
 		fmt.Fprintln(diag, err)
 		return 2
+	}
+	useShell := false
+	if *service == "" && !*jsonLines && !*trace && !*builtinMode {
+		useShell = wantShellFlag || profile.PeerShell(f.Arg(0))
+	}
+	if useShell {
+		if err := client.ValidateShellCommandLength(command); err != nil {
+			fmt.Fprintln(diag, err)
+			return 2
+		}
+	} else {
+		if err := client.ValidateCommandLength(command); err != nil {
+			fmt.Fprintln(diag, err)
+			return 2
+		}
 	}
 	// Ctrl+C closes the socket. Report an interrupt consistently, without
 	// printing the resulting transport error as a network failure.
@@ -155,6 +187,42 @@ func run(ctx context.Context, args []string, in io.Reader, out, diag io.Writer) 
 			return conn.Run(line, stdout, stderr, *timeout)
 		})
 	}
+	if useShell {
+		inFile, _ := in.(*os.File)
+		outFile, _ := out.(*os.File)
+		stdinTTY := termio.IsTerminal(inFile)
+		usePTY := *forcePTY || (!*disablePTY && command == "" && stdinTTY)
+		opts := client.ShellOptions{
+			Command: command,
+			PTY:     usePTY,
+			Term:    os.Getenv("TERM"),
+			Env:     forwardEnv(),
+		}
+		sessCtx, cancelSess := context.WithCancel(ctx)
+		defer cancelSess()
+		if usePTY {
+			ttyFile := outFile
+			if !termio.IsTerminal(ttyFile) {
+				ttyFile = inFile
+			}
+			if cols, rows, ok := termio.GetSize(ttyFile); ok {
+				opts.Cols, opts.Rows = cols, rows
+			}
+			if stdinTTY {
+				restore, err := termio.MakeRaw(inFile, outFile)
+				if err == nil {
+					defer restore()
+				}
+			}
+			opts.Resize = termio.WatchResize(sessCtx, ttyFile)
+		}
+		t := time.Now()
+		code := result(conn.Shell(sessCtx, opts, in, out, diag))
+		if *timing {
+			fmt.Fprintf(diag, "命令耗时 %s，累计 %s，退出码 %d\n", time.Since(t).Round(time.Microsecond), time.Since(start).Round(time.Microsecond), code)
+		}
+		return code
+	}
 	execute := func(line string) int {
 		t := time.Now()
 		code := result(conn.Run(line, out, diag, *timeout))
@@ -170,4 +238,14 @@ func run(ctx context.Context, args []string, in io.Reader, out, diag io.Writer) 
 		return execute(command)
 	}
 	return commandLoop(ctx, f.Arg(0), in, diag, execute)
+}
+
+func forwardEnv() map[string]string {
+	env := make(map[string]string, 6)
+	for _, key := range []string{"TERM", "COLORTERM", "NO_COLOR", "LANG", "LC_ALL", "LC_CTYPE"} {
+		if v := os.Getenv(key); v != "" {
+			env[key] = v
+		}
+	}
+	return env
 }
