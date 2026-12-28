@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/GitZhangChi/pairssh/internal/wire"
@@ -21,7 +20,7 @@ import (
 
 const (
 	maxLine   = wire.MaxCommandBytes
-	maxOutput = 8 << 20
+	maxOutput = wire.MaxOutputBytes
 )
 
 // Session holds a virtual working directory relative to the shared root.
@@ -63,7 +62,7 @@ func (s *Session) Run(line string) (stdout, stderr []byte, status int) {
 	if s.root == nil {
 		return failure(1, "会话已关闭")
 	}
-	if len(line) > maxLine || !safeLine(line) {
+	if len(line) > maxLine || !wire.SafeLine(line) {
 		return failure(2, "请输入一行不含控制字符的 UTF-8 文本，最多 4096 字节")
 	}
 	cmd, arg, _ := strings.Cut(strings.TrimSpace(line), " ")
@@ -121,7 +120,7 @@ func identity(cmd string) ([]byte, []byte, int) {
 			value = u.Username
 		}
 	}
-	if err != nil || value == "" || len(value) >= maxOutput || !safeLine(value) {
+	if err != nil || value == "" || len(value) >= maxOutput || !wire.SafeLine(value) {
 		return failure(1, cmd+" 无法读取")
 	}
 	return []byte(value + "\n"), nil, 0
@@ -225,7 +224,7 @@ func list(dir *os.File) ([]byte, []byte, int) {
 		batch, err := dir.Readdirnames(128)
 		for _, name := range batch {
 			size += len(name) + 1
-			if size > maxOutput || !safeLine(name) {
+			if size > maxOutput || !wire.SafeLine(name) {
 				return failure(1, "目录列表超过 8 MiB 或含有无效文件名")
 			}
 			names = append(names, name)
@@ -247,14 +246,6 @@ func list(dir *os.File) ([]byte, []byte, int) {
 	return out.Bytes(), nil, 0
 }
 
-func unsafeRune(r rune) bool {
-	return unicode.IsControl(r) || r == '\u2028' || r == '\u2029' || unicode.Is(unicode.Bidi_Control, r)
-}
-
-func safeLine(s string) bool {
-	return utf8.ValidString(s) && !strings.ContainsFunc(s, unsafeRune)
-}
-
 func safeText(data []byte) bool {
 	for len(data) > 0 {
 		r, n := utf8.DecodeRune(data)
@@ -267,7 +258,7 @@ func safeText(data []byte) bool {
 				return false
 			}
 		default:
-			if (r == utf8.RuneError && n == 1) || unsafeRune(r) {
+			if (r == utf8.RuneError && n == 1) || wire.UnsafeRune(r) {
 				return false
 			}
 		}

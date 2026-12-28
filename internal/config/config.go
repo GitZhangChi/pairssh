@@ -21,8 +21,9 @@ type Keys struct {
 }
 
 type Peer struct {
-	Address string   `json:"address,omitempty"`
-	Sources []string `json:"sources,omitempty"`
+	Address           string   `json:"address,omitempty"`
+	FallbackAddresses []string `json:"fallback_addresses,omitempty"`
+	Sources           []string `json:"sources,omitempty"`
 	Keys
 }
 

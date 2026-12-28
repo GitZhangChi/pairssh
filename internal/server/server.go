@@ -161,8 +161,12 @@ func (s *Server) handle(ctx context.Context, raw net.Conn) {
 	defer sess.Close()
 	// One request at a time keeps the virtual working directory coherent.
 	for incoming := range channels {
+		if incoming.ChannelType() == wire.ExecChannel {
+			openExec(sess, incoming)
+			continue
+		}
 		if incoming.ChannelType() != "session" || len(incoming.ExtraData()) != 0 {
-			_ = incoming.Reject(ssh.Prohibited, "只支持 session")
+			_ = incoming.Reject(ssh.Prohibited, "不支持该通道")
 			continue
 		}
 		ch, reqs, err := incoming.Accept()
@@ -171,6 +175,43 @@ func (s *Server) handle(ctx context.Context, raw net.Conn) {
 		}
 		s.session(ctx, conn, sess, ch, reqs)
 	}
+}
+
+// The v3 channel bundles one built-in command with the open request. It
+// never reaches the external subsystem dispatcher, even for a service name.
+func openExec(b *builtin.Session, incoming ssh.NewChannel) {
+	var request wire.Request
+	data := incoming.ExtraData()
+	if len(data) > 4+wire.MaxCommandBytes || ssh.Unmarshal(data, &request) != nil {
+		_ = incoming.Reject(ssh.Prohibited, "命令格式无效")
+		return
+	}
+	ch, reqs, err := incoming.Accept()
+	if err != nil {
+		return
+	}
+	defer ch.Close()
+	go ssh.DiscardRequests(reqs)
+	execBuiltin(b, ch, request.Value)
+}
+
+func execBuiltin(b *builtin.Session, ch ssh.Channel, line string) {
+	out, diag, code := b.Run(line)
+	if len(out) > 0 {
+		if _, err := ch.Write(out); err != nil {
+			return
+		}
+	}
+	if len(diag) > 0 {
+		if _, err := ch.Stderr().Write(diag); err != nil {
+			return
+		}
+	}
+	sendStatus(ch, code)
+}
+
+func sendStatus(ch ssh.Channel, status int) {
+	_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(wire.Exit{Status: uint32(status)}))
 }
 
 func (s *Server) session(ctx context.Context, conn *ssh.ServerConn, b *builtin.Session, ch ssh.Channel, reqs <-chan *ssh.Request) {
@@ -201,24 +242,16 @@ func (s *Server) session(ctx context.Context, conn *ssh.ServerConn, b *builtin.S
 			if err := req.Reply(true, nil); err != nil {
 				return
 			}
+			if req.Type == "exec" {
+				go ssh.DiscardRequests(reqs)
+				execBuiltin(b, ch, request.Value)
+				return
+			}
 			childCtx, cancel := context.WithCancel(ctx)
 			defer cancel()
 			go func() { ssh.DiscardRequests(reqs); cancel() }()
-			var status int
-			if req.Type == "exec" {
-				out, diag, code := b.Run(request.Value)
-				if len(out) > 0 {
-					_, _ = ch.Write(out)
-				}
-				if len(diag) > 0 {
-					_, _ = ch.Stderr().Write(diag)
-				}
-				status = code
-			} else {
-				log.Printf("设备 %s 请求子系统 %s", user, request.Value)
-				status = runService(childCtx, conn, ch, service)
-			}
-			_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(wire.Exit{Status: uint32(status)}))
+			log.Printf("设备 %s 请求子系统 %s", user, request.Value)
+			sendStatus(ch, runService(childCtx, conn, ch, service))
 			return
 		}
 	}

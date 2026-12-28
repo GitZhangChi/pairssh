@@ -30,6 +30,27 @@ The device name becomes the SSH username. Match it exactly to the peer entry on 
 
 The operating system chooses the source address. A destination can be a DNS name, IPv4 literal or bracketed IPv6 literal and port 1–65535. Resolution happens when dialing. The host key stays pinned across DNS changes. Use ASCII DNS labels, including Punycode for international names.
 
+### Alternate endpoints
+
+If the same server is reachable through multiple routes, put the preferred endpoint first. For example, a laptop can try a private address followed by the server's VPN name. Replace the addresses and the pin with your own verified values.
+
+```json
+{
+  "name": "desk",
+  "peers": {
+    "reports": {
+      "address": "192.0.2.10:24822",
+      "fallback_addresses": ["reports.vpn.example.org:24822"],
+      "host_key": "ssh-ed25519 <reports-host-public-key>"
+    }
+  }
+}
+```
+
+The optional list accepts one to three additional, distinct destinations. DNS and TCP attempts run in order. Each receives an equal share of the remaining time, so an immediate failure leaves time for the next route. All attempts and the single SSH handshake share the original `-timeout` budget.
+
+Once any TCP connection succeeds, the route is fixed. A failed handshake, changed host key, rejected identity or interrupted command ends the attempt. There is no automatic replay. Choose endpoints that reach the same server, configure the server's actual observed sources, and keep its firewall restrictions. This setting provides neither a relay nor a new listener.
+
 ### Server
 
 ```json
@@ -81,6 +102,6 @@ To replace a compromised identity, stop its use and remove its grants. Generate 
 
 Directory precedence is `-dir`, `PAIRSSH_DIR`, `HSSH_DIR`, then `~/.config/pairssh`. If the new directory does not exist, an existing `~/.config/hssh` is reused. A new directory takes precedence even if incomplete. For deterministic service startup, pass an explicit absolute directory. Nothing is automatically moved, copied or rekeyed.
 
-The legacy top-level `address` keeps the original private or loopback IPv4 restrictions, binds outbound traffic to that interface and pins each source to its peer's IPv4 address. Both public keys and ports of at least 1024 are required. Do not mix it with `listen` or `sources`.
+The legacy top-level `address` keeps the original private or loopback IPv4 restrictions, binds outbound traffic to that interface and pins each source to its peer's IPv4 address. Both public keys and ports of at least 1024 are required. Do not mix it with `listen`, `sources` or `fallback_addresses`. When a laptop leaves this network, the legacy client cannot bind its address. The server waits for its configured address to return.
 
 To migrate a two-way configuration, change the top-level `address` to `listen`. Add a `sources` list to each inbound peer, initially using its old IP without the port. Check the route selected by the OS, especially on multi-interface hosts. Preserve both peer keys and the existing `share`. Validate and test each direction before retiring the prior binaries. Existing paired SSH installations can upgrade one side at a time.

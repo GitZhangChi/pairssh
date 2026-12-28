@@ -94,4 +94,19 @@ Keep cloud and host firewalls restricted to the same sources. The two endpoints 
 
 Built-ins are `hostname`, `whoami`, `pwd`, `cd`, `ls`, `cat` and `echo`. Use `/` on all platforms. Each command is limited to 4,096 bytes and file or listing output to 8 MiB. Batch mode stops at the first error. Subsystems are disabled by default and run with the service account's privileges when enabled.
 
+## Reuse a client in a script
+
+Launching a fresh process for each command can dominate latency, especially on Windows. With the current source build, start `pairssh -jsonl reports` once. Write a JSON object and a newline, flush stdin, then read one response line. Check each `status` before continuing. Close stdin to exit. No background service is installed on the client.
+
+```sh
+printf '%s\n' '{"command":"pwd"}' '{"command":"echo ready"}' | pairssh -jsonl reports
+```
+
+```jsonl
+{"status":0,"stdout":"/\n","stderr":""}
+{"status":0,"stdout":"ready\n","stderr":""}
+```
+
+This works with v0.1.0 servers. Upgrading both ends also removes one network round trip per built-in. See [the stream contract](docs/architecture.md#json-lines) and [alternate endpoints for roaming clients](docs/configuration.md#alternate-endpoints).
+
 [Protocol and performance](docs/architecture.md) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)

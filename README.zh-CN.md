@@ -86,4 +86,21 @@ pairssh -trace reports hostname
 
 需要以双向字节流调用固定任务时，使用 `pairssh -service export reports`。子系统默认关闭。管理员须指定程序、脚本摘要、固定参数和授权设备。外部程序按服务账号权限运行，共享目录边界只约束内置文件命令。
 
+## 脚本连续执行命令
+
+使用当前源码编译的客户端，可以启动一次 `pairssh -jsonl reports`，让多条命令共用一个进程、一次认证和一个工作目录。在 Windows PowerShell 中可以这样调用。
+
+```powershell
+'{"command":"pwd"}', '{"command":"echo ready"}' | .\pairssh.exe -jsonl reports
+```
+
+```jsonl
+{"status":0,"stdout":"/\n","stderr":""}
+{"status":0,"stdout":"ready\n","stderr":""}
+```
+
+调用方每写入一行就刷新输入，再读取一行回复。检查每条回复的 `status`，命令失败后仍能继续。关闭标准输入即可退出。此模式兼容 v0.1.0 服务端。两端都升级后，内置命令还能少一次网络往返。详见[输入输出约定](docs/architecture.md#json-lines)。
+
+切换网络时，可为同一台设备配置[备用地址](docs/configuration.md#alternate-endpoints)。这些地址需要事先可达，并共用同一把已核对的主机公钥。旧配置仍绑定原网卡，不会自动对外开放。
+
 [架构和计时](docs/architecture.md) · [旧配置迁移](docs/configuration.md#existing-installations) · [贡献指南](CONTRIBUTING.md) · [MIT 许可证](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
