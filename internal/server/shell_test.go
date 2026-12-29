@@ -3,10 +3,13 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"net"
 	"runtime"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/GitZhangChi/pairssh/internal/client"
@@ -169,6 +172,36 @@ func TestShellExecPipesAndExitCode(t *testing.T) {
 			t.Fatalf("builtin pwd failed on shell peer: code=%d err=%v out=%q", code, err, out.String())
 		}
 	})
+}
+
+func TestShellStdinTermination(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix cat stream test")
+	}
+	for _, tc := range []struct {
+		name string
+		in   io.Reader
+		want error
+	}{
+		{"nil", nil, nil},
+		{"read_error", iotest.ErrReader(io.ErrClosedPipe), io.ErrClosedPipe},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, cleanup := startShellTestServer(t, true)
+			defer cleanup()
+			limit := time.AfterFunc(5*time.Second, func() { _ = conn.Close() })
+			defer limit.Stop()
+			var out bytes.Buffer
+			code, err := conn.Shell(t.Context(), client.ShellOptions{Command: "cat && printf done"}, tc.in, &out, io.Discard)
+			if tc.want != nil {
+				if code != 255 || !errors.Is(err, tc.want) {
+					t.Fatalf("exit=%d error=%v, want input error %v", code, err, tc.want)
+				}
+			} else if code != 0 || err != nil || out.String() != "done" {
+				t.Fatalf("exit=%d error=%v out=%q", code, err, out.String())
+			}
+		})
+	}
 }
 
 func TestShellPTYAndResize(t *testing.T) {

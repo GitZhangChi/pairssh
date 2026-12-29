@@ -56,7 +56,11 @@ func (c *Client) Shell(ctx context.Context, opts ShellOptions, in io.Reader, out
 		if value == "" {
 			continue
 		}
-		_, _ = ch.SendRequest("env", true, ssh.Marshal(wire.EnvReq{Name: name, Value: value}))
+		// Optional hints stay ordered before the acknowledged PTY and shell
+		// requests, without a round trip for each variable.
+		if _, err := ch.SendRequest("env", false, ssh.Marshal(wire.EnvReq{Name: name, Value: value})); err != nil {
+			return 255, err
+		}
 	}
 
 	if opts.PTY {
@@ -112,17 +116,31 @@ func (c *Client) Shell(ctx context.Context, opts ShellOptions, in io.Reader, out
 		}()
 	}
 
-	if in != nil {
-		go func() {
-			_, err := io.Copy(ch, in)
-			if err != nil {
-				return
-			}
-			_ = ch.CloseWrite()
-		}()
-	}
+	inputErr := make(chan error, 1)
+	go func() {
+		var err error
+		if in != nil {
+			_, err = io.Copy(ch, in)
+		}
+		if err == nil {
+			err = ch.CloseWrite()
+		}
+		// A command can exit before consuming all of stdin. In that case
+		// SSH writes return EOF and the remote exit status still applies.
+		if err != nil && err != io.EOF {
+			inputErr <- err
+			_ = ch.Close()
+		}
+	}()
 
-	return c.receive(ch, requests, out, diag)
+	code, err := c.receive(ch, requests, out, diag)
+	// Never wait for or close a caller's terminal after the command exits.
+	select {
+	case failure := <-inputErr:
+		return 255, failure
+	default:
+		return code, err
+	}
 }
 
 func (c *Client) keepaliveLoop(ctx context.Context) {
