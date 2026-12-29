@@ -12,13 +12,19 @@ pairssh                          pairsshd
    |--- next session on the same TCP ----->|  same working directory
 ```
 
-The initial source filter precedes the SSH handshake. The server checks the source again against the **specific authenticated peer**. A peer with only a dialing address has no inbound grant. The server accepts at most 24 connections, allows 10 seconds for the handshake and limits an authenticated connection to an hour. Requests run sequentially within a connection.
+The initial source filter precedes the SSH handshake. The server checks the source again against the **specific authenticated peer**. A peer with only a dialing address has no inbound grant. The server accepts at most 24 connections and allows 10 seconds for the handshake. The one-hour connection limit applies to peers without shell access. Connections with shell access use keepalives instead. Requests run sequentially within a connection.
 
 Once the host key and client identity are verified, the client checks the server's SSH identification string. A server advertising `SSH-2.0-PairSSH_3` supports the `exec-v1@gitzhangchi.github.io` channel. Its open payload is one SSH string of up to 4,096 bytes. The server accepts the channel and dispatches the built-in immediately, saving the separate `exec` request round trip. The reply uses standard channel data, extended data for stderr and one `exit-status`. A missing or ambiguous status is a transport error.
 
 Other servers receive standard `session` then `exec` messages. The choice is made before a command is sent. A rejected channel or lost reply never triggers a second attempt. Both paths use the same built-in dispatcher and working directory. Each client connection processes one request at a time. Overlapping calls fail with `client.ErrBusy` to protect the working directory and deadline.
 
-Registered subsystems always require a separate `session` and an authorized `subsystem` request. The new channel cannot dispatch them. No shell, environment injection, PTY or forwarding requests are supported. File commands use [os.Root](https://pkg.go.dev/os#Root) and virtual slash-separated paths. Their safety also depends on the [contents of the shared directory](../SECURITY.md).
+Registered subsystems always require a separate `session` and an authorized `subsystem` request. The built-in channel cannot dispatch them. Built-in file commands use [os.Root](https://pkg.go.dev/os#Root) and virtual slash-separated paths. Their safety also depends on the [contents of the shared directory](../SECURITY.md).
+
+## Shell sessions
+
+The server requires an explicit `"shell": true` grant for each peer that can run OS commands. The client sends optional environment hints in order on the session channel without requesting individual replies. The server filters them against its allowlist. A write failure stops setup. PTY allocation and shell or command execution still require acknowledgments.
+
+For piped commands, empty or exhausted input sends EOF while both output streams continue to drain. A local read failure aborts the channel and the client reports an error. The client never retries the command.
 
 ## JSON Lines
 
@@ -26,7 +32,7 @@ Registered subsystems always require a separate `session` and an authorized `sub
 
 Each reply has numeric `status` and string `stdout` and `stderr`. Newlines inside the strings are escaped. Empty output still produces a response. Each stream is limited to 8 MiB before JSON encoding. A failed built-in returns a nonzero status without closing the stream. The caller must inspect each reply, including for `cd`. Plain batch mode still stops on the first error.
 
-Close stdin to finish with exit 0. Malformed input exits 2, interruption exits 130 and transport or output failure exits 255. A request without a complete reply has an unknown outcome. There is no reconnect, retry or local command listener. The one-hour connection limit still applies. This mode accepts `-dir` and `-timeout` and is mutually exclusive with timing, service and offline modes.
+Close stdin to finish with exit 0. Malformed input exits 2, interruption exits 130 and transport or output failure exits 255. A request without a complete reply has an unknown outcome. There is no reconnect, retry or local command listener. The peer's connection limit still applies. This mode accepts `-dir` and `-timeout` and is mutually exclusive with timing, service and offline modes.
 
 ## Registered subsystems
 
